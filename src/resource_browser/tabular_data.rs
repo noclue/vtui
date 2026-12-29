@@ -154,4 +154,17 @@ pub trait TableDataSource {
         let _ = layout;
         self.iter()
     }
+
+    /// Only the rows from `start`, at most `count`.
+    fn visible_rows(
+        &mut self,
+        layout: &ColumnLayout,
+        start: usize,
+        count: usize,
+    ) -> Vec<Row<'static>> {
+        self.iter_for_layout(layout)
+            .skip(start)
+            .take(count)
+            .collect()
+    }
 }

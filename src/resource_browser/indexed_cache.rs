@@ -202,6 +202,22 @@ where
         }))
     }
 
+    fn visible_rows(
+        &mut self,
+        layout: &ColumnLayout,
+        start: usize,
+        count: usize,
+    ) -> Vec<Row<'static>> {
+        self.ensure_indices_updated();
+        let indices = self.indices.as_deref().unwrap_or_default();
+        let perf = self.perf.as_ref().and_then(|p| p.read().ok());
+        let cache = self.cache.read().expect("ObjectCache lock poisoned");
+        let visible = indices.iter().skip(start).take(count);
+        visible
+            .map(|&i| T::inventory_row_for_layout(&cache[i], perf.as_deref(), layout))
+            .collect()
+    }
+
     fn header_row(&self) -> Vec<&'static str> {
         T::header_row()
     }

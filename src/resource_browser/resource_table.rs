@@ -117,7 +117,19 @@ impl<'a> StatefulWidget for ResourceTableWidget<'a> {
             .position(state.selected().unwrap_or(0))
             .viewport_content_length(inner.height.saturating_sub(1) as usize);
 
-        let rows = self.resources.iter_for_layout(&layout);
+        // Build only the rows on the screen. Every row is one line high.
+        let len = self.resources.len();
+        let height = inner.height.saturating_sub(1).max(1) as usize;
+        let selected = state.selected().map(|s| s.min(len.saturating_sub(1)));
+        let mut offset = state.offset().min(len.saturating_sub(1));
+        if let Some(selected) = selected {
+            offset = offset.clamp((selected + 1).saturating_sub(height), selected);
+        }
+        *state = TableState::new()
+            .with_offset(offset)
+            .with_selected(selected);
+        let rows = self.resources.visible_rows(&layout, offset, height);
+        let mut on_screen = TableState::new().with_selected(selected.map(|s| s - offset));
 
         let table = Table::new(rows, layout.constraints.clone())
             .block(block)
@@ -126,7 +138,7 @@ impl<'a> StatefulWidget for ResourceTableWidget<'a> {
             .highlight_symbol("▶ ")
             .row_highlight_style(Style::default().bg(Color::DarkGray));
 
-        StatefulWidget::render(table, area, buf, state);
+        StatefulWidget::render(table, area, buf, &mut on_screen);
 
         let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
