@@ -141,7 +141,7 @@ impl TabularData for DatastoreDetails {
 pub async fn get_datastore_hosts(
     client: VimClientHandle,
     datastore: &ManagedObjectReference,
-) -> anyhow::Result<Vec<ManagedObjectReference>> {
+) -> vim_rs::core::client::Result<Vec<ManagedObjectReference>> {
     let ds_stor = Datastore::new(client.clone(), &datastore.value.clone());
     let mount_infos = ds_stor.host().await?;
     let Some(mount_infos) = mount_infos else {

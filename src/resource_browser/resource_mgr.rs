@@ -1,8 +1,9 @@
 use super::events;
 use crate::event::{AppEvent, EventHandler};
+use crate::live::{Applied, LiveSource, LiveView, Prepared, Target};
 use crate::perf_worker::PerfRequest;
 use crate::resource_browser::cluster::ClusterDetails;
-use crate::resource_browser::data_loaders;
+use crate::resource_browser::data_loaders::{LiveTable, load, load_prepared, property_target};
 use crate::resource_browser::datastore::{DatastoreDetails, get_datastore_hosts};
 use crate::resource_browser::hints::{HELP_HINTS, HELP_HINTS_EVENTS, get_expand_hint};
 use crate::resource_browser::host::Host;
@@ -15,42 +16,28 @@ use crate::resource_browser::vm::VmData;
 use crate::resource_type::ResourceType;
 use anyhow::anyhow;
 use crossterm::event::{KeyCode, KeyEvent};
-use log::{debug, info, warn};
+use log::{debug, info};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
-use std::cell::RefCell;
-use std::rc::Rc;
-use vim_rs::core::client::VimClientHandle;
-use vim_rs::core::pc_cache::CacheManager;
-use vim_rs::mo::EventHistoryCollector;
+use std::time::Instant;
+use vim_rs::core::error::Result as HubResult;
 use vim_rs::types::enums::MoTypesEnum;
 use vim_rs::types::structs::ManagedObjectReference;
 
-/// Extra teardown beyond removing the PropertyCollector filter (e.g. session event collectors).
-#[derive(Debug)]
-pub(crate) enum ResourceCleanup {
-    None,
-    EventCollector(ManagedObjectReference),
-}
-
 pub struct ResourceManager {
-    /// Cache manager for managing object caches.
-    cache_mgr: Rc<RefCell<CacheManager>>,
-    /// Client for interacting with the vSphere API.
-    client: VimClientHandle,
+    /// Where new tables get their data.
+    source: LiveSource,
     /// Data source for the table view.
     resources: Box<dyn TableDataSource>,
-    /// PropertyCollector filter for the current view
-    filter: ManagedObjectReference,
+    /// Keeps `resources` up to date.
+    live: LiveView,
     /// Ratatui Table state for managing the current selection and scroll position.
     table_state: TableState,
     /// Parent object reference for the current view when expanding a sub collection e.g. VMs in host.
     parent: Option<(ManagedObjectReference, String)>,
-    /// Table state to apply after data is loaded.
+    /// Table state from the history, until the table has enough rows for it.
     pending_table_state: Option<(usize, Option<usize>)>, // (offset, selected_index)
-    /// Session objects that must be destroyed when leaving this table source.
-    source_cleanup: ResourceCleanup,
     /// Live CPU/mem % samples for VM/Host sparklines (visible rows).
     perf_snapshot: PerfSnapshotShare,
     /// Inner height of the table block last render (`body_area.height - 2`); used for visible-row perf queries.
@@ -75,12 +62,16 @@ pub struct HistoryRecord {
 }
 
 impl HistoryRecord {
-    fn from_current_state(resource_mgr: &ResourceManager) -> Self {
+    pub(crate) fn from_current_state(resource_mgr: &ResourceManager) -> Self {
+        let table_state = &resource_mgr.table_state;
+        let (offset, selected_index) = resource_mgr
+            .pending_table_state
+            .unwrap_or((table_state.offset(), table_state.selected()));
         Self {
             resource_type: resource_mgr.resource_type(),
             parent: resource_mgr.parent.clone(),
-            selected_index: resource_mgr.table_state.selected(),
-            offset: resource_mgr.table_state.offset(),
+            selected_index,
+            offset,
             search_filter: resource_mgr.resources.get_filter(),
             sort: resource_mgr.resources.get_sort_setting(),
         }
@@ -88,132 +79,108 @@ impl HistoryRecord {
 }
 
 impl ResourceManager {
-    /// Creates a new ResourceManager instance i.e. table view. It automatically loads virtual
-    /// machine table at the start.
-    ///
-    /// # Arguments
-    ///
-    /// * `client` - A reference to the vSphere API client.
-    /// * `cache_mgr` - A reference to the cache manager for managing object caches.
-    pub async fn new(
-        client: VimClientHandle,
-        cache_mgr: Rc<RefCell<CacheManager>>,
-        resource_type: ResourceType,
-    ) -> anyhow::Result<Self> {
+    /// Opens the table of all objects of this type. The rows arrive in the background.
+    pub fn new(source: LiveSource, resource_type: ResourceType) -> anyhow::Result<Self> {
         debug!(
             "Creating resource manager for resource type: {}",
             resource_type
         );
-        let (resources, filter, source_cleanup) =
-            Self::load_from_container(resource_type, cache_mgr.clone(), &client).await?;
-
-        let perf_snapshot = new_perf_snapshot_share();
-        let mgr = Self {
-            cache_mgr,
-            client,
-            resources,
-            filter,
+        let LiveTable { table, live } = Self::load_from_container(&source, resource_type)?;
+        Ok(Self {
+            source,
+            resources: table,
+            live,
             table_state: TableState::default(),
             parent: None,
             pending_table_state: None,
-            source_cleanup,
-            perf_snapshot,
+            perf_snapshot: new_perf_snapshot_share(),
             last_table_inner_height: 0,
-        };
-        Ok(mgr)
+        })
     }
 
-    pub async fn from_history_record(
-        record: HistoryRecord,
-        client: VimClientHandle,
-        cache_mgr: Rc<RefCell<CacheManager>>,
-    ) -> anyhow::Result<Self> {
+    pub fn from_history_record(record: HistoryRecord, source: LiveSource) -> anyhow::Result<Self> {
         debug!(
             "Creating resource manager from history record. Resource type: {}",
             record.resource_type
         );
-        let (mut resources, filter, source_cleanup) = if let Some(ref parent) = record.parent {
-            Self::load_parent_collection(
-                record.resource_type,
-                &parent.0,
-                cache_mgr.clone(),
-                &client,
-            )
-            .await?
-        } else {
-            Self::load_from_container(record.resource_type, cache_mgr.clone(), &client).await?
-        };
-
-        // Apply text filter and sort settings
-        resources.set_filter(record.search_filter);
-        if let Some((column, descending)) = record.sort {
-            resources.set_sort_setting(column, descending);
-        } else {
-            resources.set_sort_column(None);
-        }
-
-        // Make sure the data reflects our settings
-        resources.invalidate();
-
-        let perf_snapshot = new_perf_snapshot_share();
-        let mgr = Self {
-            cache_mgr,
-            client,
-            resources,
-            filter,
+        let LiveTable { table, live } = Self::load_record(&source, &record)?;
+        let mut mgr = Self {
+            source,
+            resources: table,
+            live,
             table_state: TableState::default(),
-            parent: record.parent,
-            pending_table_state: Some((record.offset, record.selected_index)),
-            source_cleanup,
-            perf_snapshot,
+            parent: None,
+            pending_table_state: None,
+            perf_snapshot: new_perf_snapshot_share(),
             last_table_inner_height: 0,
         };
+        mgr.apply_history_settings(record);
         Ok(mgr)
     }
 
-    pub async fn load_history_record(
-        &mut self,
-        previous_state: HistoryRecord,
-    ) -> anyhow::Result<()> {
-        if let Some(parent) = previous_state.parent {
-            let _ = self
-                .expand_parent_collection(previous_state.resource_type, &parent.0, parent.1)
-                .await?;
-        } else {
-            self.parent = None;
-            self.load_resource_type_int(previous_state.resource_type)
-                .await?;
+    pub fn load_history_record(&mut self, record: HistoryRecord) -> anyhow::Result<()> {
+        let table = Self::load_record(&self.source, &record)?;
+        self.apply_new_table_source(table);
+        self.apply_history_settings(record);
+        Ok(())
+    }
+
+    fn load_record(source: &LiveSource, record: &HistoryRecord) -> anyhow::Result<LiveTable> {
+        match &record.parent {
+            Some((parent, _)) => Self::load_parent_collection(source, record.resource_type, parent),
+            None => Self::load_from_container(source, record.resource_type),
         }
+    }
 
-        // Store the table state to be applied after data is loaded
-        self.pending_table_state = Some((previous_state.offset, previous_state.selected_index));
-
-        self.resources.set_filter(previous_state.search_filter);
-        if let Some((column, descending)) = previous_state.sort {
+    fn apply_history_settings(&mut self, record: HistoryRecord) {
+        self.parent = record.parent;
+        self.pending_table_state = Some((record.offset, record.selected_index));
+        self.resources.set_filter(record.search_filter);
+        if let Some((column, descending)) = record.sort {
             self.resources.set_sort_setting(column, descending);
         } else {
             self.resources.set_sort_column(None);
         }
         self.resources.invalidate();
-
-        Ok(())
     }
+
+    /// Takes over what the hub has sent.
+    pub fn apply(&mut self, deadline: Instant) -> HubResult<Applied> {
+        let applied = self.live.apply(deadline);
+        match &applied {
+            Ok(applied) if applied.changed || applied.synced => {
+                self.resources.invalidate();
+                self.restore_table_state(applied.synced);
+            }
+            Ok(_) => {}
+            // Some updates may have been applied before it.
+            Err(_) => self.resources.invalidate(),
+        }
+        applied
+    }
+
+    /// The rows arrive in batches, so the old position may not exist yet.
+    fn restore_table_state(&mut self, complete: bool) {
+        if let Some((offset, selected)) = self.pending_table_state {
+            let (state, done) = restored_position(offset, selected, self.resources.len(), complete);
+            self.table_state = state;
+            if done {
+                self.pending_table_state = None;
+            }
+        }
+    }
+
+    pub fn live(&mut self) -> &mut LiveView {
+        &mut self.live
+    }
+
     pub fn save_state(&mut self, events: &mut EventHandler) {
         let record = HistoryRecord::from_current_state(self);
         events.send(AppEvent::ResourceManagerHistory(record));
     }
     pub fn set_filter(&mut self, filter: Option<String>) {
+        self.pending_table_state = None;
         self.resources.set_filter(filter)
-    }
-
-    pub fn invalidate(&mut self) {
-        self.resources.invalidate();
-        // Apply any pending table state after data is loaded
-        if let Some((offset, selected)) = self.pending_table_state.take() {
-            self.table_state = TableState::default()
-                .with_offset(offset)
-                .with_selected(selected);
-        }
     }
 
     pub fn resource_type(&self) -> ResourceType {
@@ -275,67 +242,43 @@ impl ResourceManager {
         out
     }
 
-    pub async fn handle_key(
+    pub fn handle_key(
         &mut self,
         key: &KeyEvent,
         events: &mut EventHandler,
     ) -> anyhow::Result<ResourceBrowserKeyResult> {
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.table_state.scroll_down_by(1),
-            KeyCode::Char('k') | KeyCode::Up => self.table_state.scroll_up_by(1),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.pending_table_state = None;
+                self.table_state.scroll_down_by(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.pending_table_state = None;
+                self.table_state.scroll_up_by(1);
+            }
 
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                 // Convert char to column index (0-based)
                 let column_idx = c.to_digit(10).unwrap() as usize - 1;
+                self.pending_table_state = None;
                 self.resources.set_sort_column(Some(column_idx));
             }
-            KeyCode::Char('0') => self.resources.set_sort_column(None),
+            KeyCode::Char('0') => {
+                self.pending_table_state = None;
+                self.resources.set_sort_column(None);
+            }
 
-            // Add shortcut keys to sub-collections - (n)etwork, (d)atastore, (h)ost, (v)m, (c)luster
-            KeyCode::Char('n') => {
-                let new_view = self
-                    .expand_collection(ResourceType::Network, events)
-                    .await?;
-                return Ok(ResourceBrowserKeyResult {
-                    handled: true,
-                    new_perf_view: new_view,
-                });
-            }
-            KeyCode::Char('d') => {
-                let new_view = self
-                    .expand_collection(ResourceType::Datastore, events)
-                    .await?;
-                return Ok(ResourceBrowserKeyResult {
-                    handled: true,
-                    new_perf_view: new_view,
-                });
-            }
-            KeyCode::Char('h') => {
-                let new_view = self.expand_collection(ResourceType::Host, events).await?;
-                return Ok(ResourceBrowserKeyResult {
-                    handled: true,
-                    new_perf_view: new_view,
-                });
-            }
-            KeyCode::Char('v') => {
-                let new_view = self
-                    .expand_collection(ResourceType::VirtualMachine, events)
-                    .await?;
-                return Ok(ResourceBrowserKeyResult {
-                    handled: true,
-                    new_perf_view: new_view,
-                });
-            }
-            //KeyCode::Char('c') => self.events.send(AppEvent::ExpandCollection(ResourceType::Cluster)),
-            KeyCode::Char('t') => {
-                let new_view = self.expand_collection(ResourceType::Task, events).await?;
-                return Ok(ResourceBrowserKeyResult {
-                    handled: true,
-                    new_perf_view: new_view,
-                });
-            }
-            KeyCode::Char('e') => {
-                let new_view = self.expand_collection(ResourceType::Event, events).await?;
+            // Add shortcut keys to sub-collections - (n)etwork, (d)atastore, (h)ost, (v)m, (t)ask, (e)vent
+            KeyCode::Char(c @ ('n' | 'd' | 'h' | 'v' | 't' | 'e')) => {
+                let resource_type = match c {
+                    'n' => ResourceType::Network,
+                    'd' => ResourceType::Datastore,
+                    'h' => ResourceType::Host,
+                    'v' => ResourceType::VirtualMachine,
+                    't' => ResourceType::Task,
+                    _ => ResourceType::Event,
+                };
+                let new_view = self.expand_collection(resource_type, events)?;
                 return Ok(ResourceBrowserKeyResult {
                     handled: true,
                     new_perf_view: new_view,
@@ -408,14 +351,17 @@ impl ResourceManager {
             new_perf_view: false,
         })
     }
-    pub(crate) async fn load_resource_type(
+    pub(crate) fn load_resource_type(
         &mut self,
         resource_type: ResourceType,
         events: &mut EventHandler,
     ) -> anyhow::Result<()> {
+        let table = Self::load_from_container(&self.source, resource_type)?;
         // Save the current navigation state
         self.save_state(events);
-        self.load_resource_type_int(resource_type).await
+        self.parent = None;
+        self.apply_new_table_source(table);
+        Ok(())
     }
 
     /// Returns hints tuple for the current resource type. First element are the left column hints,
@@ -430,20 +376,32 @@ impl ResourceManager {
     }
 
     /// Returns `true` if the table source was replaced (caller should bump perf generation).
-    async fn expand_collection(
+    fn expand_collection(
         &mut self,
         resource_type: ResourceType,
         events: &mut EventHandler,
     ) -> anyhow::Result<bool> {
-        // Save the current navigation state
-        self.save_state(events);
         // Read the id of the currently selected resource
-        let Some((selected_id, selected_name)) = self.selected_item() else {
+        let Some((parent_id, parent_name)) = self.selected_item() else {
             return Ok(false);
         };
-
-        self.expand_parent_collection(resource_type, &selected_id, selected_name)
-            .await
+        info!(
+            "Expanding collection: resource: {}, parent: {} [{:?}]",
+            resource_type, parent_name, parent_id
+        );
+        let table = match Self::load_parent_collection(&self.source, resource_type, &parent_id) {
+            Ok(table) => table,
+            Err(err) if err.is::<UnsupportedExpansion>() => {
+                debug!("Ignoring unsupported expansion: {err}");
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        // Only now, or the history gets an entry for a view that never opened.
+        self.save_state(events);
+        self.apply_new_table_source(table);
+        self.parent = Some((parent_id, parent_name));
+        Ok(true)
     }
 
     fn selected_item(&mut self) -> Option<(ManagedObjectReference, String)> {
@@ -452,281 +410,103 @@ impl ResourceManager {
         Some((selected_id, selected_name))
     }
 
-    async fn expand_parent_collection(
-        &mut self,
+    /// Fails with [`UnsupportedExpansion`] before anything is sent.
+    fn load_parent_collection(
+        source: &LiveSource,
         resource_type: ResourceType,
-        parent_id: &ManagedObjectReference,
-        parent_name: String,
-    ) -> anyhow::Result<bool> {
-        let cache_mgr = self.cache_mgr.clone();
-        let client = &self.client;
-
-        info!(
-            "Expanding collection: resource: {}, parent: {} [{:?}]",
-            resource_type, parent_name, parent_id
-        );
-        let res = Self::load_parent_collection(resource_type, parent_id, cache_mgr, client).await;
-
-        match res {
-            Ok((resources, filter, cleanup)) => {
-                self.apply_new_table_source(resources, filter, cleanup)
-                    .await?;
-                self.parent = Some((parent_id.clone(), parent_name));
-                Ok(true)
+        parent: &ManagedObjectReference,
+    ) -> anyhow::Result<LiveTable> {
+        use MoTypesEnum::{
+            ClusterComputeResource, Datastore, DistributedVirtualPortgroup, HostSystem, Network,
+            OpaqueNetwork, VirtualMachine,
+        };
+        match (resource_type, &parent.r#type) {
+            (
+                ResourceType::VirtualMachine,
+                HostSystem | Datastore | Network | DistributedVirtualPortgroup | OpaqueNetwork,
+            ) => load::<VmData>(source, property_target(parent, "vm")),
+            (ResourceType::VirtualMachine, ClusterComputeResource) => {
+                load::<VmData>(source, Target::Container(parent.clone()))
             }
-            Err(err) => {
-                // Check if it's our specific error type
-                if let Some(ResourceError::UnsupportedExpansion {
-                    resource_type,
-                    parent_type,
-                }) = err.downcast_ref::<ResourceError>()
-                {
-                    debug!(
-                        "Ignoring unsupported expansion: resource: {}, prent: {}",
-                        resource_type, parent_type
-                    );
-                    Ok(false)
-                } else {
-                    // Unknown/network errors - propagate up
-                    warn!(
-                        "Failed to expand collection: resource: {}, parent: {} [{:?}]: {}",
-                        resource_type, parent_name, parent_id, err
-                    );
-                    Err(err)
-                }
+            (
+                ResourceType::Host,
+                ClusterComputeResource | Network | DistributedVirtualPortgroup | OpaqueNetwork,
+            ) => load::<Host>(source, property_target(parent, "host")),
+            (ResourceType::Host, Datastore) => {
+                let datastore = parent.clone();
+                load_prepared::<Host, _>(source, |mut requests| async move {
+                    let hosts = requests
+                        .retry(|client| get_datastore_hosts(client, &datastore))
+                        .await?;
+                    Ok(Target::List(hosts).into())
+                })
             }
+            (ResourceType::Datastore, ClusterComputeResource | HostSystem) => {
+                load::<DatastoreDetails>(source, property_target(parent, "datastore"))
+            }
+            (ResourceType::Network, ClusterComputeResource | HostSystem) => {
+                load::<NetworkDetails>(source, property_target(parent, "network"))
+            }
+            (
+                ResourceType::Task,
+                ClusterComputeResource
+                | HostSystem
+                | VirtualMachine
+                | Datastore
+                | Network
+                | DistributedVirtualPortgroup
+                | OpaqueNetwork,
+            ) => Self::load_tasks(source, parent),
+            (ResourceType::Event, VirtualMachine | HostSystem | Datastore) => {
+                events::create_entity_event_view(source, parent)
+            }
+            _ => Err(UnsupportedExpansion {
+                resource_type,
+                parent_type: parent.r#type.as_str().to_string(),
+            }
+            .into()),
         }
     }
 
-    async fn load_parent_collection(
-        resource_type: ResourceType,
-        parent_id: &ManagedObjectReference,
-        cache_mgr: Rc<RefCell<CacheManager>>,
-        client: &VimClientHandle,
-    ) -> anyhow::Result<(
-        Box<dyn TableDataSource>,
-        ManagedObjectReference,
-        ResourceCleanup,
-    )> {
-        match resource_type {
-            ResourceType::VirtualMachine => match parent_id.r#type {
-                MoTypesEnum::HostSystem
-                | MoTypesEnum::Datastore
-                | MoTypesEnum::Network
-                | MoTypesEnum::DistributedVirtualPortgroup
-                | MoTypesEnum::OpaqueNetwork => {
-                    data_loaders::load_from_property::<VmData>(cache_mgr, parent_id, "vm")
-                        .await
-                        .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                MoTypesEnum::ClusterComputeResource => {
-                    data_loaders::load_from_container::<VmData>(cache_mgr, parent_id)
-                        .await
-                        .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                _ => {
-                    let r#type = parent_id.r#type.as_str();
-                    Err(ResourceError::UnsupportedExpansion {
-                        resource_type,
-                        parent_type: r#type.to_string(),
-                    }
-                    .into())
-                }
-            },
-            ResourceType::Host => match parent_id.r#type {
-                MoTypesEnum::ClusterComputeResource
-                | MoTypesEnum::Network
-                | MoTypesEnum::DistributedVirtualPortgroup
-                | MoTypesEnum::OpaqueNetwork => {
-                    data_loaders::load_from_property::<Host>(cache_mgr, parent_id, "host")
-                        .await
-                        .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                MoTypesEnum::Datastore => {
-                    let hosts = get_datastore_hosts(client.clone(), parent_id).await?;
-                    data_loaders::load_from_list::<Host>(cache_mgr, &hosts)
-                        .await
-                        .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                _ => {
-                    let r#type = parent_id.r#type.as_str();
-                    Err(ResourceError::UnsupportedExpansion {
-                        resource_type,
-                        parent_type: r#type.to_string(),
-                    }
-                    .into())
-                }
-            },
-            ResourceType::Datastore => match parent_id.r#type {
-                MoTypesEnum::ClusterComputeResource | MoTypesEnum::HostSystem => {
-                    data_loaders::load_from_property::<DatastoreDetails>(
-                        cache_mgr,
-                        parent_id,
-                        "datastore",
-                    )
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                _ => {
-                    let r#type = parent_id.r#type.as_str();
-                    Err(ResourceError::UnsupportedExpansion {
-                        resource_type,
-                        parent_type: r#type.to_string(),
-                    }
-                    .into())
-                }
-            },
-            ResourceType::Cluster => {
-                let r#type = parent_id.r#type.as_str();
-                Err(ResourceError::UnsupportedExpansion {
-                    resource_type,
-                    parent_type: r#type.to_string(),
-                }
-                .into())
-            }
-            ResourceType::Network => match parent_id.r#type {
-                MoTypesEnum::ClusterComputeResource | MoTypesEnum::HostSystem => {
-                    data_loaders::load_from_property::<NetworkDetails>(
-                        cache_mgr, parent_id, "network",
-                    )
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-                }
-                _ => {
-                    let r#type = parent_id.r#type.as_str();
-                    Err(ResourceError::UnsupportedExpansion {
-                        resource_type,
-                        parent_type: r#type.to_string(),
-                    }
-                    .into())
-                }
-            },
-            ResourceType::Task => {
-                ensure_task_descriptions_initialized(client.clone()).await?;
-                match parent_id.r#type {
-                    MoTypesEnum::ClusterComputeResource
-                    | MoTypesEnum::HostSystem
-                    | MoTypesEnum::VirtualMachine
-                    | MoTypesEnum::Datastore
-                    | MoTypesEnum::Network
-                    | MoTypesEnum::DistributedVirtualPortgroup
-                    | MoTypesEnum::OpaqueNetwork => data_loaders::load_from_property::<TaskInfo>(
-                        cache_mgr,
-                        parent_id,
-                        "recentTask",
-                    )
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None)),
-                    _ => {
-                        let r#type = parent_id.r#type.as_str();
-                        Err(ResourceError::UnsupportedExpansion {
-                            resource_type,
-                            parent_type: r#type.to_string(),
-                        }
-                        .into())
-                    }
-                }
-            }
-            ResourceType::Event => match parent_id.r#type {
-                MoTypesEnum::VirtualMachine | MoTypesEnum::HostSystem | MoTypesEnum::Datastore => {
-                    events::create_entity_event_view(client.clone(), cache_mgr, parent_id)
-                        .await
-                        .map(|(a, b, c)| (a, b, ResourceCleanup::EventCollector(c)))
-                }
-                _ => {
-                    let r#type = parent_id.r#type.as_str();
-                    Err(ResourceError::UnsupportedExpansion {
-                        resource_type,
-                        parent_type: r#type.to_string(),
-                    }
-                    .into())
-                }
-            },
-        }
+    fn load_tasks(
+        source: &LiveSource,
+        object: &ManagedObjectReference,
+    ) -> anyhow::Result<LiveTable> {
+        let target = property_target(object, "recentTask");
+        load_prepared::<TaskInfo, _>(source, |mut requests| async move {
+            requests.retry(ensure_task_descriptions_initialized).await?;
+            Ok(Prepared::from(target))
+        })
     }
 
-    async fn load_resource_type_int(&mut self, resource_type: ResourceType) -> anyhow::Result<()> {
-        self.parent = None;
-        let cache_mgr = self.cache_mgr.clone();
-        let client = &self.client;
-
-        let (resources, filter, cleanup) =
-            Self::load_from_container(resource_type, cache_mgr, client).await?;
-        self.apply_new_table_source(resources, filter, cleanup)
-            .await
-    }
-
-    async fn load_from_container(
+    fn load_from_container(
+        source: &LiveSource,
         resource_type: ResourceType,
-        cache_mgr: Rc<RefCell<CacheManager>>,
-        client: &VimClientHandle,
-    ) -> anyhow::Result<(
-        Box<dyn TableDataSource>,
-        ManagedObjectReference,
-        ResourceCleanup,
-    )> {
-        let parent = client.service_content().root_folder.clone();
+    ) -> anyhow::Result<LiveTable> {
+        let content = source.client.service_content();
+        let all = Target::Container(content.root_folder.clone());
         match resource_type {
-            ResourceType::VirtualMachine => {
-                data_loaders::load_from_container::<VmData>(cache_mgr, &parent)
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-            }
-            ResourceType::Host => data_loaders::load_from_container::<Host>(cache_mgr, &parent)
-                .await
-                .map(|(a, b)| (a, b, ResourceCleanup::None)),
-            ResourceType::Datastore => {
-                data_loaders::load_from_container::<DatastoreDetails>(cache_mgr, &parent)
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-            }
-            ResourceType::Cluster => {
-                data_loaders::load_from_container::<ClusterDetails>(cache_mgr, &parent)
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-            }
-            ResourceType::Network => {
-                data_loaders::load_from_container::<NetworkDetails>(cache_mgr, &parent)
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
-            }
+            ResourceType::VirtualMachine => load::<VmData>(source, all),
+            ResourceType::Host => load::<Host>(source, all),
+            ResourceType::Datastore => load::<DatastoreDetails>(source, all),
+            ResourceType::Cluster => load::<ClusterDetails>(source, all),
+            ResourceType::Network => load::<NetworkDetails>(source, all),
             ResourceType::Task => {
-                let task_manager = client.service_content().task_manager.as_ref();
-                let Some(task_manager) = task_manager else {
+                let Some(task_manager) = &content.task_manager else {
                     return Err(anyhow!("Task manager not available"));
                 };
-                ensure_task_descriptions_initialized(client.clone()).await?;
-                data_loaders::load_from_property::<TaskInfo>(cache_mgr, task_manager, "recentTask")
-                    .await
-                    .map(|(a, b)| (a, b, ResourceCleanup::None))
+                Self::load_tasks(source, task_manager)
             }
-            ResourceType::Event => events::create_global_event_view(client.clone(), cache_mgr)
-                .await
-                .map(|(a, b, c)| (a, b, ResourceCleanup::EventCollector(c))),
+            ResourceType::Event => events::create_global_event_view(source),
         }
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
-    async fn apply_new_table_source(
-        &mut self,
-        resources: Box<dyn TableDataSource>,
-        filter: ManagedObjectReference,
-        new_cleanup: ResourceCleanup,
-    ) -> anyhow::Result<()> {
-        let old_cleanup = std::mem::replace(&mut self.source_cleanup, new_cleanup);
-        self.cache_mgr
-            .borrow_mut()
-            .remove_cache(&self.filter)
-            .await?;
-        if let ResourceCleanup::EventCollector(moref) = old_cleanup {
-            let ec = EventHistoryCollector::new(self.client.clone(), &moref.value);
-            ec.destroy_collector()
-                .await
-                .map_err(|e| anyhow!("destroy event collector: {e}"))?;
-        }
+    /// Dropping the old `live` closes the old view on the server, in the background.
+    fn apply_new_table_source(&mut self, LiveTable { table, live }: LiveTable) {
         self.table_state = TableState::default();
-        self.resources = resources;
-        self.filter = filter;
+        self.pending_table_state = None;
+        self.resources = table;
+        self.live = live;
         if !matches!(
             self.resources.resource_type(),
             ResourceType::VirtualMachine | ResourceType::Host
@@ -734,49 +514,57 @@ impl ResourceManager {
         {
             g.clear();
         }
-        Ok(())
     }
 }
 
-impl Drop for ResourceManager {
-    fn drop(&mut self) {
-        let cache_mgr = self.cache_mgr.clone();
-        let filter = self.filter.clone();
-        let client = self.client.clone();
-        let cleanup = std::mem::replace(&mut self.source_cleanup, ResourceCleanup::None);
-        tokio::task::block_in_place(|| {
-            #[allow(clippy::await_holding_refcell_ref)]
-            tokio::runtime::Handle::current().block_on(async move {
-                debug!("Terminating ResourceManager. Releasing filter");
-                cache_mgr
-                    .borrow_mut()
-                    .remove_cache(&filter)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(
-                            "Failed to remove ResourceManager filter: {:?}, {}",
-                            filter, e
-                        );
-                    });
-                if let ResourceCleanup::EventCollector(moref) = cleanup {
-                    let ec = EventHistoryCollector::new(client, &moref.value);
-                    if let Err(e) = ec.destroy_collector().await {
-                        warn!("Failed to destroy event collector {:?}: {}", moref, e);
-                    }
-                }
-            });
-        });
-    }
+/// The position from the history as far as `len` rows allow it, and whether that is final.
+fn restored_position(
+    offset: usize,
+    selected: Option<usize>,
+    len: usize,
+    complete: bool,
+) -> (TableState, bool) {
+    let last = len.saturating_sub(1);
+    let state = TableState::default()
+        .with_offset(offset.min(last))
+        .with_selected(selected.map(|selected| selected.min(last)));
+    let long_enough = offset.max(selected.unwrap_or(0)) < len;
+    (state, complete || long_enough)
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ResourceError {
-    #[error("Cannot expand {resource_type} from parent type {parent_type}")]
-    UnsupportedExpansion {
-        resource_type: ResourceType,
-        parent_type: String,
-    },
+#[error("Cannot expand {resource_type} from parent type {parent_type}")]
+pub struct UnsupportedExpansion {
+    resource_type: ResourceType,
+    parent_type: String,
+}
 
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
+#[cfg(test)]
+mod tests {
+    use super::restored_position;
+
+    #[test]
+    fn the_old_position_waits_for_enough_rows() {
+        let (state, done) = restored_position(490, Some(500), 100, false);
+        assert_eq!(
+            (state.offset(), state.selected(), done),
+            (99, Some(99), false)
+        );
+        let (state, done) = restored_position(490, Some(500), 501, false);
+        assert_eq!(
+            (state.offset(), state.selected(), done),
+            (490, Some(500), true)
+        );
+    }
+
+    #[test]
+    fn the_old_position_ends_with_the_first_complete_state() {
+        let (state, done) = restored_position(490, Some(500), 450, true);
+        assert_eq!(
+            (state.offset(), state.selected(), done),
+            (449, Some(449), true)
+        );
+        let (state, done) = restored_position(0, None, 0, true);
+        assert_eq!((state.offset(), state.selected(), done), (0, None, true));
+    }
 }

@@ -70,6 +70,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/noclue/vtui/releas
 - Inspect raw vSphere properties for any object
 - Export object properties to a timestamped JSON file with `j`
 - Navigate backward through browsing history with `Backspace`
+- Keeps working through network outages, and logs in again when the session is lost. If something hangs, the caption in the top left corner of the view offers `Ctrl-R` to reconnect
 - Switch resource types with `r`
 - File logging under the platform state directory (see **Logging** below): separate **application** and **wire** logs with rotation and retention
 

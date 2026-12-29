@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`vim_rs` 0.8:** inventory, events, tasks, and properties now come from its update hub. Views open at once and fill in the background (`opening…`, `loading…` in the top left corner), so a slow or silent server no longer blocks keys or drawing.
+- **Outages:** the table stays usable and shows `offline, retrying`. vTUI keeps trying (`Ctrl-R` tries at once), and brings the table up to date when the server is back.
+- **Lost sessions:** vTUI logs in again by itself, once, and returns to the same row. If that fails, it waits for `Ctrl-R`. For this the password stays in memory while vTUI runs.
+- **Large tables:** only the rows on the screen are built when drawing.
+- **Quit** restores the terminal first, and then takes at most five seconds, also when the server is silent.
+
+### Fixed
+
+- Going back to a row far down in a large table finds it again when the rows arrive in several batches.
+- A key for a sub-collection that the selected row doesn't have no longer adds a useless entry to the history.
+- An error when opening a view shows a pop-up instead of ending the application.
+
 ## [0.2.10] - 2026-11-25
 
 ### Changed

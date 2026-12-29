@@ -2,10 +2,10 @@ use crate::event::EventHandler;
 use anyhow::{Context, Result};
 use app::App;
 use log::info;
-use std::cell::RefCell;
-use std::rc::Rc;
-use vim_rs::core::client::{ClientBuilder, TransportMode, VimClientHandle};
-use vim_rs::core::pc_cache::CacheManager;
+use login::Login;
+use std::sync::Arc;
+use std::time::Duration;
+use vim_rs::core::client::{Client, ClientBuilder, TransportMode};
 
 mod app;
 mod body_pane;
@@ -16,7 +16,9 @@ mod history;
 mod host_summary;
 mod host_summary_ui;
 mod inventory_path;
+mod live;
 mod logging;
+mod login;
 mod operation_types;
 mod ops;
 mod perf_overview;
@@ -31,7 +33,6 @@ mod vm_power_actions;
 mod vm_summary;
 mod vm_summary_ui;
 
-#[allow(clippy::await_holding_refcell_ref)]
 #[tokio::main]
 async fn main() -> Result<()> {
     // Load environment variables from a local `.env` file if present.
@@ -71,29 +72,27 @@ async fn main() -> Result<()> {
             return Err(err);
         }
     };
-    let cache_manager = Rc::new(RefCell::new(CacheManager::new(client.clone())?));
-    cache_manager
-        .borrow_mut()
-        .set_cancel_wait_on_filter_change(true);
-    let monitor = cache_manager.borrow().create_monitor()?;
-    let event_handler = EventHandler::new(monitor);
-    let terminal = ratatui::init();
-
-    let app_result = App::new(event_handler, cache_manager.clone(), client.clone())
-        .await?
-        .run(terminal)
-        .await;
-    ratatui::restore();
-    let destroy_result = cache_manager.borrow_mut().destroy().await;
-    if let Err(err) = client.close().await {
-        log::warn!("vSphere session logout failed: {err}");
+    let login = Login::new(&client, &resolved);
+    let result = run(client.clone(), login).await;
+    match tokio::time::timeout(Duration::from_secs(3), client.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => log::warn!("vSphere session logout failed: {err}"),
+        Err(_) => log::warn!("vSphere session logout failed: no answer from the server"),
     }
     log_handle.shutdown();
-    destroy_result?;
-    app_result
+    result
 }
 
-async fn init_vim_client(cfg: &config::ResolvedConfig) -> Result<VimClientHandle> {
+async fn run(client: Arc<Client>, login: Login) -> Result<()> {
+    let mut app = App::new(EventHandler::new(), client, login)?;
+    let result = app.run(ratatui::init()).await;
+    // First the screen: the rest can take some seconds.
+    ratatui::restore();
+    app.shutdown().await;
+    result
+}
+
+async fn init_vim_client(cfg: &config::ResolvedConfig) -> Result<Arc<Client>> {
     let transport = match cfg.protocol.as_str() {
         "auto" => TransportMode::Auto,
         "json" => TransportMode::Json,

@@ -1,6 +1,8 @@
 //! Live event table backed by `EventHistoryCollector.latestPage` and PropertyCollector updates.
 
+use crate::live::{LiveSource, LiveView, Prepared, Requests, Target, destroy_event_collector};
 use crate::prop_browser::BrowserMetadata;
+use crate::resource_browser::data_loaders::LiveTable;
 use crate::resource_browser::formatting::ID_COLUMN_WIDTH;
 use crate::resource_browser::tabular_data::TableDataSource;
 use crate::resource_type::ResourceType;
@@ -9,13 +11,11 @@ use jiff::{Timestamp, tz::TimeZone};
 use log::warn;
 use ratatui::layout::Constraint;
 use ratatui::widgets::{Cell, Row};
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 use std::sync::{Arc, RwLock};
-use vim_rs::core::client::VimClientHandle;
+use vim_rs::core::client::Result as ClientResult;
 use vim_rs::core::error::Result as VimResult;
-use vim_rs::core::pc_cache::{Cache, CacheManager, ReadWriteCacheProxy};
+use vim_rs::core::pc_cache::Cache;
 use vim_rs::mo::{EventHistoryCollector, EventManager};
 use vim_rs::types::boxed_types::ValueElements;
 use vim_rs::types::enums::{EventFilterSpecRecursionOptionEnum, MoTypesEnum, PropertyChangeOpEnum};
@@ -312,14 +312,14 @@ impl EventTableState {
     }
 }
 
+/// Gets the updates of exactly one collector: the hub keeps a filter per cache.
 pub struct EventCollectorCache {
-    collector: ManagedObjectReference,
     state: Arc<RwLock<EventTableState>>,
 }
 
 impl EventCollectorCache {
-    fn new(collector: ManagedObjectReference, state: Arc<RwLock<EventTableState>>) -> Self {
-        Self { collector, state }
+    fn new(state: Arc<RwLock<EventTableState>>) -> Self {
+        Self { state }
     }
 }
 
@@ -334,11 +334,6 @@ impl Cache for EventCollectorCache {
 
     fn process_update(&mut self, updates: Vec<ObjectUpdate>) -> VimResult<()> {
         for update in updates {
-            if update.obj.r#type != MoTypesEnum::EventHistoryCollector
-                || update.obj.value != self.collector.value
-            {
-                continue;
-            }
             let Some(changes) = update.change_set else {
                 continue;
             };
@@ -599,95 +594,73 @@ fn base_event_filter(entity: Option<EventFilterSpecByEntity>) -> EventFilterSpec
     }
 }
 
-#[allow(clippy::await_holding_refcell_ref)]
-async fn create_event_table(
-    client: VimClientHandle,
-    cache_mgr: Rc<RefCell<CacheManager>>,
-    filter: EventFilterSpec,
-) -> anyhow::Result<(
-    Box<dyn TableDataSource>,
-    ManagedObjectReference,
-    ManagedObjectReference,
-)> {
-    let event_manager_moref = client
+fn create_event_table(source: &LiveSource, filter: EventFilterSpec) -> anyhow::Result<LiveTable> {
+    let event_manager = source
+        .client
         .service_content()
         .event_manager
         .clone()
         .context("EventManager not available")?;
-    let em = EventManager::new(client.clone(), &event_manager_moref.value);
-    let collector_moref = em
-        .create_collector_for_events(&filter)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-    let ehc = EventHistoryCollector::new(client.clone(), &collector_moref.value);
-    ehc.set_collector_page_size(EVENT_PAGE_SIZE)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
     let state = Arc::new(RwLock::new(EventTableState::new()));
-    if let Some(initial) = ehc
-        .latest_page()
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-    {
-        state.write().expect("lock").replace_rows(initial);
-    }
-
-    let cache = Arc::new(RwLock::new(EventCollectorCache::new(
-        collector_moref.clone(),
-        state.clone(),
-    )));
-    let pc_filter = cache_mgr
-        .borrow_mut()
-        .add_cache(
-            Box::new(ReadWriteCacheProxy::new(cache)),
-            vec![ObjectSpec {
-                obj: collector_moref.clone(),
-                skip: Some(false),
-                select_set: None,
-            }],
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-    Ok((
-        Box::new(EventTableDataSource::new(state)),
-        pc_filter,
-        collector_moref,
-    ))
+    let cache = Box::new(EventCollectorCache::new(state.clone()));
+    let live = LiveView::open(source, cache, |requests| {
+        create_collector(requests, event_manager, filter)
+    })?;
+    let table = Box::new(EventTableDataSource::new(state));
+    Ok(LiveTable { table, live })
 }
 
-pub async fn create_global_event_view(
-    client: VimClientHandle,
-    cache_mgr: Rc<RefCell<CacheManager>>,
-) -> anyhow::Result<(
-    Box<dyn TableDataSource>,
-    ManagedObjectReference,
-    ManagedObjectReference,
-)> {
-    let root = client.service_content().root_folder.clone();
+/// The first page isn't read here: it comes with the first update of `latestPage`.
+async fn create_collector(
+    mut requests: Requests,
+    event_manager: ManagedObjectReference,
+    filter: EventFilterSpec,
+) -> ClientResult<Prepared> {
+    let collector = requests
+        .retry(|client| {
+            let event_manager = EventManager::new(client, &event_manager.value);
+            let filter = &filter;
+            async move { event_manager.create_collector_for_events(filter).await }
+        })
+        .await?;
+    let page_size = requests
+        .retry(|client| {
+            let collector = EventHistoryCollector::new(client, &collector.value);
+            async move { collector.set_collector_page_size(EVENT_PAGE_SIZE).await }
+        })
+        .await;
+    if let Err(error) = page_size {
+        destroy_event_collector(requests.client, &collector).await;
+        return Err(error);
+    }
+    Ok(Prepared {
+        target: Target::Objects(vec![ObjectSpec {
+            obj: collector.clone(),
+            skip: Some(false),
+            select_set: None,
+        }]),
+        event_collector: Some(collector),
+    })
+}
+
+pub(crate) fn create_global_event_view(source: &LiveSource) -> anyhow::Result<LiveTable> {
+    let root = source.client.service_content().root_folder.clone();
     let filter = base_event_filter(Some(EventFilterSpecByEntity {
         entity: root,
         recursion: EventFilterSpecRecursionOptionEnum::All,
     }));
-    create_event_table(client, cache_mgr, filter).await
+    create_event_table(source, filter)
 }
 
-pub async fn create_entity_event_view(
-    client: VimClientHandle,
-    cache_mgr: Rc<RefCell<CacheManager>>,
+pub(crate) fn create_entity_event_view(
+    source: &LiveSource,
     entity: &ManagedObjectReference,
-) -> anyhow::Result<(
-    Box<dyn TableDataSource>,
-    ManagedObjectReference,
-    ManagedObjectReference,
-)> {
+) -> anyhow::Result<LiveTable> {
     let filter = base_event_filter(Some(EventFilterSpecByEntity {
         entity: entity.clone(),
         recursion: EventFilterSpecRecursionOptionEnum::Self_,
     }));
-    create_event_table(client, cache_mgr, filter).await
+    create_event_table(source, filter)
 }
 
 #[cfg(test)]
