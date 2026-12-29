@@ -7,7 +7,6 @@ rust-version = "1.91"
 description = "Terminal UI for browsing VMware vSphere inventory"
 license = "Apache-2.0"
 repository = "https://github.com/noclue/vtui"
-homepage = "https://github.com/noclue/vtui"
 readme = "README.md"
 keywords = ["tui", "vmware", "vsphere", "esxi", "terminal"]
 categories = ["command-line-utilities"]
