@@ -30,14 +30,14 @@ pub fn start_hub(
     number: u64,
     events: mpsc::UnboundedSender<Event>,
 ) -> Result<Hub> {
-    // Only the simulator needs this. It costs a new start of all caches for each new one.
+    // Works around faults of the simulator. Wrong for real servers.
     let is_simulator = client
         .service_content()
         .about
         .full_name
         .contains("govmomi simulator");
     let hub = HubBuilder::new(client.clone())
-        .cancel_wait_on_filter_change(is_simulator)
+        .for_vcsim(is_simulator)
         // Never. The table stays on the screen, and is up to date again after the outage.
         .give_up_after(Duration::MAX)
         .spawn()?;
