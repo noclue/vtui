@@ -8,14 +8,13 @@ use crate::vm_power_actions::VmActionContext;
 use crate::vm_summary::VmSummary;
 use anyhow::{Context, Result};
 use futures::{FutureExt, StreamExt};
-use log::{debug, trace};
 use ratatui::crossterm::event::Event as CrosstermEvent;
-use tokio::sync::{mpsc, watch};
-use vim_rs::core::pc_cache::Monitor;
-use vim_rs::types::structs::{ManagedObjectReference, PropertyFilterUpdate};
-
-/// Long-poll timeout for PropertyCollector (`WaitForUpdatesEx`), in **seconds** (see `vim_rs::Monitor::wait_updates`).
-const PROPERTY_COLLECTOR_WAIT_TIMEOUT_S: i32 = 60;
+use std::collections::VecDeque;
+use tokio::sync::mpsc;
+use vim_rs::core::client::Error as ClientError;
+use vim_rs::core::error::Error;
+use vim_rs::core::hub::HubStatus;
+use vim_rs::types::structs::ManagedObjectReference;
 
 /// Representation of all possible events.
 #[derive(Debug)]
@@ -35,12 +34,30 @@ pub enum Event {
 pub enum AppEvent {
     /// Quit the application.
     Quit,
-    /// Property collector events.
-    ///
-    /// These events are emitted by the property collector waiting for updates.
-    PropertyCollector(Vec<PropertyFilterUpdate>),
-    /// Error Message
-    ErrorMessage(String),
+    /// The server knows now what the view wants. The objects follow through its mailbox.
+    ViewOpened {
+        view: u64,
+    },
+    /// A view could not be opened on the server.
+    ViewFailed {
+        view: u64,
+        error: Error,
+    },
+    /// The update hub with this number has another state.
+    HubStatus {
+        hub: u64,
+        status: HubStatus,
+    },
+    /// The answer to Ctrl-R, asked while the hub with this number was in use.
+    ServerChecked {
+        hub: u64,
+        result: Result<(), ClientError>,
+    },
+    /// The new login that the hub with this number needed is done.
+    LoggedIn {
+        hub: u64,
+        result: Result<(), String>,
+    },
 
     /// Search events.
     OpenSearch,
@@ -133,30 +150,24 @@ pub struct EventHandler {
     sender: mpsc::UnboundedSender<Event>,
     /// Event receiver channel.
     receiver: mpsc::UnboundedReceiver<Event>,
+    /// What the UI has sent to itself while it handled an event. This goes before everything in
+    /// the channel: a key that opens a pop-up must open it before the next key is handled.
+    own: VecDeque<AppEvent>,
 
     event_dispatch: Option<tokio::task::JoinHandle<Result<()>>>,
-    /// When `true`, the PropertyCollector task arms `Monitor::wait_updates` sequentially (never concurrently with crossterm).
-    pc_demand_tx: watch::Sender<bool>,
 }
 
 impl EventHandler {
-    /// Constructs a new instance of [`EventHandler`] and spawns tasks for terminal input and
-    /// PropertyCollector waits (demand-driven; no `select!` with crossterm).
-    pub fn new(monitor: Monitor) -> Self {
+    /// Constructs a new instance of [`EventHandler`] and spawns a task for terminal input.
+    pub fn new() -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let internal_sender = sender.clone();
-        let (pc_demand_tx, pc_demand_rx) = watch::channel(false);
-        let event_dispatch = tokio::spawn(async move {
-            let terminal = run_terminal_loop(internal_sender.clone());
-            let pc = run_property_collector_loop(internal_sender, monitor, pc_demand_rx);
-            tokio::try_join!(terminal, pc)?;
-            Ok(())
-        });
+        let event_dispatch = tokio::spawn(run_terminal_loop(internal_sender));
         Self {
             sender,
             receiver,
+            own: VecDeque::new(),
             event_dispatch: Some(event_dispatch),
-            pc_demand_tx,
         }
     }
 
@@ -165,18 +176,8 @@ impl EventHandler {
         self.sender.clone()
     }
 
-    /// Set whether PropertyCollector long-polls should run. When `false`, the current wait is
-    /// allowed to finish; the next wait is not started until demand is `true` again.
-    pub fn set_property_collector_demand(&self, wanted: bool) {
-        let _ = self.pc_demand_tx.send(wanted);
-        trace!(
-            target: "pc_wait",
-            "property collector demand set to {}",
-            wanted
-        );
-    }
-
-    /// Receives an event from the sender.
+    /// Receives the next event: first the app events of [`Self::send`], then the terminal and the
+    /// background tasks.
     ///
     /// This function blocks until an event is received.
     ///
@@ -186,24 +187,23 @@ impl EventHandler {
     /// error occurs in the event thread. In practice, this should not happen unless there is a
     /// problem with the underlying terminal.
     pub async fn next(&mut self) -> Result<Event> {
+        if let Some(event) = self.own.pop_front() {
+            return Ok(Event::App(Box::new(event)));
+        }
         self.receiver
             .recv()
             .await
             .context("Failed to receive event")
     }
 
-    /// Queue an app event to be sent to the event receiver.
+    /// Queue an app event from the UI itself. It is handled before any key that is typed already.
     ///
-    /// This is useful for sending events to the event handler which will be processed by the next
-    /// iteration of the application's event loop.
+    /// Background tasks use [`Self::clone_event_sender`] instead.
     pub fn send(&mut self, app_event: AppEvent) {
-        // Ignore the result as the reciever cannot be dropped while this struct still has a
-        // reference to it
-        let _ = self.sender.send(Event::App(Box::new(app_event)));
+        self.own.push_back(app_event);
     }
 
-    /// Shuts down the event handler. Safely closes the receiver and waits for the event thread to
-    /// finish dropping objects allocated on the server.
+    /// Closes the receiver and waits for the terminal task to finish.
     pub async fn shutdown(&mut self) -> Result<()> {
         self.receiver.close();
         if let Some(event_dispatch) = self.event_dispatch.take() {
@@ -213,7 +213,7 @@ impl EventHandler {
     }
 }
 
-/// Crossterm only — does not share a `select!` with PropertyCollector waits.
+/// Reads the terminal until the receiver is closed.
 async fn run_terminal_loop(sender: mpsc::UnboundedSender<Event>) -> Result<()> {
     let mut reader = crossterm::event::EventStream::new();
     loop {
@@ -229,64 +229,46 @@ async fn run_terminal_loop(sender: mpsc::UnboundedSender<Event>) -> Result<()> {
     Ok(())
 }
 
-/// Sequential PropertyCollector waits only; respects [`PROPERTY_COLLECTOR_WAIT_TIMEOUT_S`].
-async fn run_property_collector_loop(
-    sender: mpsc::UnboundedSender<Event>,
-    mut monitor: Monitor,
-    mut pc_demand_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    loop {
-        // Wait until demand is true or sender shut down
-        loop {
-            tokio::select! {
-                _ = sender.closed() => {
-                    return Ok(());
-                }
-                r = pc_demand_rx.changed() => {
-                    if r.is_err() {
-                        return Ok(());
-                    }
-                    if *pc_demand_rx.borrow() {
-                        debug!(target: "pc_wait", "property collector wait loop: demand on, arming wait");
-                        break;
-                    }
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
 
-        // Demand is true: one wait at a time; re-check demand after each completion
-        loop {
-            if !*pc_demand_rx.borrow() {
-                debug!(
-                    target: "pc_wait",
-                    "property collector wait loop: demand off, pausing after current cycle"
-                );
-                break;
-            }
-
-            tokio::select! {
-                _ = sender.closed() => {
-                    return Ok(());
-                }
-                updates_result = monitor.wait_updates(PROPERTY_COLLECTOR_WAIT_TIMEOUT_S) => {
-                    debug!(target: "pc_wait", "property collector wait completed");
-                    match updates_result {
-                        Ok(None) => continue,
-                        Err(e) => {
-                            let _ = sender.send(Event::App(Box::new(AppEvent::ErrorMessage(
-                                format!("Error waiting for updates: {}", e),
-                            ))));
-                            continue;
-                        }
-                        Ok(Some(updates)) => {
-                            let _ = sender.send(Event::App(Box::new(AppEvent::PropertyCollector(
-                                updates,
-                            ))));
-                            continue;
-                        }
-                    }
-                }
-            }
+    fn without_terminal() -> EventHandler {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        EventHandler {
+            sender,
+            receiver,
+            own: VecDeque::new(),
+            event_dispatch: None,
         }
+    }
+
+    #[tokio::test]
+    async fn own_events_go_before_typed_keys() {
+        let mut events = without_terminal();
+        let terminal = events.clone_event_sender();
+        for c in ['/', 'q'] {
+            let key = KeyEvent::from(KeyCode::Char(c));
+            terminal
+                .send(Event::Crossterm(CrosstermEvent::Key(key)))
+                .unwrap();
+        }
+        let is_key = |event: Event, c| matches!(event, Event::Crossterm(CrosstermEvent::Key(key)) if key.code == KeyCode::Char(c));
+        let is_app = |event: Event| match event {
+            Event::App(event) => *event,
+            Event::Crossterm(event) => panic!("{event:?} came too early"),
+        };
+
+        assert!(is_key(events.next().await.unwrap(), '/'));
+        events.send(AppEvent::OpenSearch);
+        events.send(AppEvent::OpenResourceSelection);
+
+        // In the order they were sent, and only then the next key.
+        let first = is_app(events.next().await.unwrap());
+        assert!(matches!(first, AppEvent::OpenSearch));
+        let second = is_app(events.next().await.unwrap());
+        assert!(matches!(second, AppEvent::OpenResourceSelection));
+        assert!(is_key(events.next().await.unwrap(), 'q'));
     }
 }

@@ -1,21 +1,22 @@
 use crate::event::{AppEvent, EventHandler};
+use crate::live::{Applied, LiveSource, LiveView, Target};
 use crate::prop_browser::browser::{BrowserMetadata, PropertyBrowser, PropertyBrowserState};
 use crossterm::event::{KeyCode, KeyEvent};
-use log::{debug, warn};
+use log::debug;
 use miniserde::json::Object;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use std::cell::RefCell;
 use std::ops::DerefMut;
-use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use tui_tree_widget::TreeState;
-use vim_rs::core::pc_cache::{CacheManager, ReadWriteCacheProxy};
+use vim_rs::core::error::Result as HubResult;
+use vim_rs::core::pc_cache::ReadWriteCacheProxy;
 use vim_rs::types::structs::{ManagedObjectReference, ObjectSpec};
 
 pub struct PropertyBrowserManager {
-    cache_mgr: Rc<RefCell<CacheManager>>,
-    filter: ManagedObjectReference,
+    source: LiveSource,
+    live: LiveView,
     browser_state: Arc<RwLock<PropertyBrowserState>>,
     obj: ManagedObjectReference,
 }
@@ -97,7 +98,7 @@ impl StaticPropertyBrowserManager {
         frame.render_stateful_widget(props, body_area, state.deref_mut());
     }
 
-    pub async fn handle_key(
+    pub fn handle_key(
         &mut self,
         key: &KeyEvent,
         events: &mut EventHandler,
@@ -167,112 +168,56 @@ impl StaticPropertyBrowserManager {
 }
 
 impl PropertyBrowserManager {
-    #[allow(clippy::await_holding_refcell_ref)]
-    pub async fn new(
-        cache_mgr: Rc<RefCell<CacheManager>>,
+    /// Opens an empty view. The properties arrive in the background.
+    pub fn new(
+        source: LiveSource,
         obj: ManagedObjectReference,
+        tree_state: Option<TreeState<String>>,
     ) -> anyhow::Result<Self> {
         debug!(
             "PropertyBrowserManager::new creating live browser for {}:{}",
             obj.r#type.as_str(),
             obj.value
         );
-        let browser_state = Arc::new(RwLock::new(
-            PropertyBrowserState::new(obj.clone(), None).await?,
-        ));
-
-        let filter = cache_mgr
-            .borrow_mut()
-            .add_cache(
-                Box::new(ReadWriteCacheProxy::new(browser_state.clone())),
-                vec![ObjectSpec {
-                    obj: obj.clone(),
-                    skip: Some(false),
-                    select_set: None,
-                }],
-            )
-            .await?;
-        debug!(
-            "PropertyBrowserManager::new registered filter={} for {}:{}",
-            filter.value,
-            obj.r#type.as_str(),
-            obj.value
-        );
-
+        let state = PropertyBrowserState::new(obj.clone(), tree_state);
+        let browser_state = Arc::new(RwLock::new(state));
+        let target = Target::Objects(vec![ObjectSpec {
+            obj: obj.clone(),
+            skip: Some(false),
+            select_set: None,
+        }]);
+        let cache = Box::new(ReadWriteCacheProxy::new(browser_state.clone()));
+        let live = LiveView::open(&source, cache, |_| std::future::ready(Ok(target.into())))?;
         Ok(Self {
-            cache_mgr,
-            filter,
+            source,
+            live,
             browser_state,
             obj,
         })
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
-    pub async fn from_history_record(
-        record: PropertyHistoryRecord,
-        cache_mgr: Rc<RefCell<CacheManager>>,
-    ) -> anyhow::Result<Self> {
-        let PropertyHistoryRecord::Managed { obj, state } = record else {
-            anyhow::bail!("expected managed property history record");
-        };
-        debug!(
-            "PropertyBrowserManager::from_history_record restoring {}:{}",
-            obj.r#type.as_str(),
-            obj.value
-        );
-        let browser_state = Arc::new(RwLock::new(
-            PropertyBrowserState::new(obj.clone(), Some(state)).await?,
-        ));
-
-        let filter = cache_mgr
-            .borrow_mut()
-            .add_cache(
-                Box::new(ReadWriteCacheProxy::new(browser_state.clone())),
-                vec![ObjectSpec {
-                    obj: obj.clone(),
-                    skip: Some(false),
-                    select_set: None,
-                }],
-            )
-            .await?;
-        debug!(
-            "PropertyBrowserManager::from_history_record registered filter={} for {}:{}",
-            filter.value,
-            obj.r#type.as_str(),
-            obj.value
-        );
-
-        let mgr = Self {
-            cache_mgr,
-            filter,
-            browser_state,
-            obj,
-        };
-
-        Ok(mgr)
+    /// Takes over what the hub has sent.
+    pub fn apply(&mut self, deadline: Instant) -> HubResult<Applied> {
+        self.live.apply(deadline)
     }
 
-    pub async fn load_history_record(
-        &mut self,
-        entry: PropertyHistoryRecord,
-    ) -> anyhow::Result<()> {
-        let PropertyHistoryRecord::Managed { obj, state } = entry else {
-            anyhow::bail!("expected managed property history record");
-        };
-        let _ = self.load_int(obj, Some(state)).await?;
-        Ok(())
+    pub fn live(&mut self) -> &mut LiveView {
+        &mut self.live
     }
 
-    pub fn save_state(&mut self, events: &mut EventHandler) {
+    /// The object, and the position in its tree. The tree is back at its start afterwards.
+    pub fn take_position(&mut self) -> (ManagedObjectReference, TreeState<String>) {
         let tree_state = self
             .browser_state
             .write()
             .expect("PropertyBrowserState lock poisoned")
             .replace_tree_state(None);
-        let entry = PropertyHistoryRecord::Managed {
-            obj: self.obj.clone(),
-            state: tree_state,
-        };
+        (self.obj.clone(), tree_state)
+    }
+
+    pub fn save_state(&mut self, events: &mut EventHandler) {
+        let (obj, state) = self.take_position();
+        let entry = PropertyHistoryRecord::Managed { obj, state };
         events.send(AppEvent::PropertyManagerHistory(entry));
     }
 
@@ -285,7 +230,7 @@ impl PropertyBrowserManager {
         frame.render_stateful_widget(props, body_area, state.deref_mut());
     }
 
-    pub async fn handle_key(
+    pub fn handle_key(
         &mut self,
         key: &KeyEvent,
         events: &mut EventHandler,
@@ -316,7 +261,7 @@ impl PropertyBrowserManager {
                     .right();
             }
             KeyCode::Enter => {
-                self.enter(events).await?;
+                self.enter(events)?;
             }
             KeyCode::Char('j') => {
                 self.browser_state
@@ -331,19 +276,6 @@ impl PropertyBrowserManager {
         Ok(true)
     }
 
-    pub async fn load(
-        &mut self,
-        obj: ManagedObjectReference,
-        events: &mut EventHandler,
-    ) -> anyhow::Result<bool> {
-        if self.obj.value == obj.value {
-            return Ok(false);
-        }
-        let old_obj = self.obj.clone();
-        let res = self.load_int(obj, None).await?;
-        self.add_history(old_obj, res, events);
-        Ok(true)
-    }
     pub fn get_hints(&self) -> (&'static [&'static str], &'static [&'static str]) {
         (
             &[],
@@ -357,95 +289,20 @@ impl PropertyBrowserManager {
         )
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
-    async fn load_int(
-        &mut self,
-        obj: ManagedObjectReference,
-        new_tree_state: Option<TreeState<String>>,
-    ) -> anyhow::Result<TreeState<String>> {
-        self.cache_mgr
-            .borrow_mut()
-            .remove_cache(&self.filter)
-            .await?;
-        self.obj = obj;
-
-        let tree_state = self
-            .browser_state
-            .write()
-            .expect("PropertyBrowserState lock poisoned")
-            .set_obj(self.obj.clone(), new_tree_state)?;
-
-        let new_filter = self
-            .cache_mgr
-            .borrow_mut()
-            .add_cache(
-                Box::new(ReadWriteCacheProxy::new(self.browser_state.clone())),
-                vec![ObjectSpec {
-                    obj: self.obj.clone(),
-                    skip: Some(false),
-                    select_set: None,
-                }],
-            )
-            .await?;
-        debug!(
-            "PropertyBrowserManager::load_int registered replacement filter={} for {}:{}",
-            new_filter.value,
-            self.obj.r#type.as_str(),
-            self.obj.value
-        );
-        self.filter = new_filter;
-
-        Ok(tree_state)
-    }
-
-    async fn enter(&mut self, events: &mut EventHandler) -> anyhow::Result<bool> {
+    fn enter(&mut self, events: &mut EventHandler) -> anyhow::Result<()> {
         let selected = self
             .browser_state
             .read()
             .expect("PropertyBrowserState lock poisoned")
             .get_selected_object();
-        let Some(selected) = selected else {
-            return Ok(false);
-        };
-
-        self.load(selected, events).await?;
-        Ok(true)
-    }
-
-    fn add_history(
-        &mut self,
-        selected_object: ManagedObjectReference,
-        tree_state: TreeState<String>,
-        events: &mut EventHandler,
-    ) {
-        let entry = PropertyHistoryRecord::Managed {
-            obj: selected_object,
-            state: tree_state,
-        };
-        events.send(AppEvent::PropertyManagerHistory(entry));
-    }
-}
-
-impl Drop for PropertyBrowserManager {
-    fn drop(&mut self) {
-        let cache_mgr = self.cache_mgr.clone();
-        let filter = self.filter.clone();
-        tokio::task::block_in_place(|| {
-            #[allow(clippy::await_holding_refcell_ref)]
-            tokio::runtime::Handle::current().block_on(async move {
-                debug!("Terminating PropertyBrowserManager. Releasing filter");
-                cache_mgr
-                    .borrow_mut()
-                    .remove_cache(&filter)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(
-                            "Failed to remove PropertyBrowserManager filter: {:?}, {}",
-                            filter, e
-                        );
-                    });
-            });
-        });
+        if let Some(selected) = selected
+            && selected.value != self.obj.value
+        {
+            let next = Self::new(self.source.clone(), selected, None)?;
+            self.save_state(events);
+            *self = next;
+        }
+        Ok(())
     }
 }
 

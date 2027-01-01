@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph, ScrollbarOrientation, StatefulWidget, Widget};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Write;
 use std::mem;
 use std::path::PathBuf;
@@ -51,24 +52,24 @@ pub struct PropertyBrowserState {
     /// property values at all. Distinguishes "still waiting for the first
     /// update" from "server returned nothing" so `render()` can show an
     /// explicit placeholder instead of an empty, black body area. Reset on
-    /// every successful apply_update and on `set_obj` / `load_json_root`.
+    /// every successful apply_update and on `load_json_root`.
     loaded_but_empty: bool,
+    /// The properties that have come back so far in the resync that is under way.
+    resynced: Option<HashSet<String>>,
 }
 
 impl PropertyBrowserState {
-    pub async fn new(
-        obj: ManagedObjectReference,
-        tree_state: Option<TreeState<String>>,
-    ) -> anyhow::Result<Self> {
+    pub fn new(obj: ManagedObjectReference, tree_state: Option<TreeState<String>>) -> Self {
         let metadata = BrowserMetadata::for_managed_object(&obj);
-        Ok(Self {
+        Self {
             obj: Some(obj),
             metadata,
             properties: IndexMap::new(),
             items: Vec::new(),
             state: tree_state.unwrap_or_default(),
             loaded_but_empty: false,
-        })
+            resynced: None,
+        }
     }
 
     /// Static snapshot (e.g. event data object): no PropertyCollector, no managed-object `obj`.
@@ -87,6 +88,7 @@ impl PropertyBrowserState {
             items: Vec::new(),
             state: TreeState::default(),
             loaded_but_empty: false,
+            resynced: None,
         };
         let _ = s.load_json_root(metadata, None, root, tree_state);
         Ok(s)
@@ -114,19 +116,6 @@ impl PropertyBrowserState {
             self.state = self.clean_state();
         }
         prev
-    }
-
-    pub fn set_obj(
-        &mut self,
-        obj: ManagedObjectReference,
-        new_tree_state: Option<TreeState<String>>,
-    ) -> anyhow::Result<TreeState<String>> {
-        self.obj = Some(obj.clone());
-        self.metadata = BrowserMetadata::for_managed_object(&obj);
-        self.items = Vec::new();
-        self.properties = IndexMap::new();
-        self.loaded_but_empty = false;
-        Ok(self.replace_tree_state(new_tree_state))
     }
 
     pub fn replace_tree_state(
@@ -237,6 +226,9 @@ impl PropertyBrowserState {
             let name = change.name;
             match change.op {
                 PropertyChangeOpEnum::Assign => {
+                    if let Some(resynced) = &mut self.resynced {
+                        resynced.insert(name.clone());
+                    }
                     if let Some(value) = change.val {
                         let json_value = to_json_value(&value, &name)?;
                         self.update_item(&name, &json_value);
@@ -468,6 +460,25 @@ impl Cache for PropertyBrowserState {
             }
         }
         Ok(())
+    }
+
+    fn begin_resync(&mut self) {
+        self.resynced = Some(HashSet::new());
+    }
+
+    /// Everything that has not come back is gone: single properties, or all if the object is gone.
+    fn end_resync(&mut self) -> vim_rs::core::pc_helpers::Result<()> {
+        if let Some(resynced) = self.resynced.take() {
+            self.properties.retain(|name, _| resynced.contains(name));
+            self.items
+                .retain(|item| resynced.contains(item.identifier()));
+        }
+        Ok(())
+    }
+
+    fn on_synced(&mut self) {
+        // Nothing will come any more, so don't show "Loading".
+        self.loaded_but_empty = self.properties.is_empty();
     }
 }
 
@@ -702,7 +713,6 @@ fn empty_state_lines(state: &PropertyBrowserState) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod property_browser_state_unit_tests {
     use super::{BrowserMetadata, PropertyBrowserState};
-    use futures::executor::block_on;
     use miniserde::json::{Object, Value};
     use vim_rs::core::pc_cache::Cache;
     use vim_rs::types::boxed_types::ValueElements;
@@ -822,32 +832,53 @@ mod property_browser_state_unit_tests {
         assert!(state.get_selected_object().is_none());
     }
 
-    #[test]
-    fn set_obj_clears_properties_and_updates_metadata() {
-        let root = json_object_str(r#"{"f":1}"#);
-        let mut state = block_on(PropertyBrowserState::new(vm_moref(), None)).expect("new");
-        let _ = state.load_json_root(
-            BrowserMetadata::for_managed_object(&vm_moref()),
-            Some(vm_moref()),
-            root,
-            None,
-        );
-        assert!(!state.properties.is_empty());
-        let new_obj = ManagedObjectReference {
-            r#type: MoTypesEnum::HostSystem,
-            value: "host-9".into(),
-        };
-        let _ = state.set_obj(new_obj.clone(), None).expect("set_obj");
-        assert!(state.properties.is_empty());
-        assert!(state.items.is_empty());
-        assert_eq!(state.obj.as_ref().expect("obj").value, "host-9");
+    fn assign(name: &str) -> ObjectUpdate {
+        ObjectUpdate {
+            kind: ObjectUpdateKindEnum::Enter,
+            obj: vm_moref(),
+            change_set: Some(vec![PropertyChange {
+                name: name.into(),
+                op: PropertyChangeOpEnum::Assign,
+                val: Some(VimAny::Value(ValueElements::PrimitiveString("v".into()))),
+            }]),
+            missing_set: None,
+        }
     }
 
-    #[tokio::test]
-    async fn process_update_assign_updates_name_property() {
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+    #[test]
+    fn a_resync_removes_properties_that_do_not_come_back() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
+        state
+            .process_update(vec![assign("name"), assign("annotation")])
+            .unwrap();
+        state.begin_resync();
+        state.process_update(vec![assign("name")]).unwrap();
+        assert_eq!(state.properties.len(), 2);
+        state.end_resync().unwrap();
+        assert_eq!(state.properties.keys().collect::<Vec<_>>(), ["name"]);
+        assert_eq!(state.items.len(), 1);
+    }
+
+    #[test]
+    fn a_resync_without_the_object_clears_the_view() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
+        state.process_update(vec![assign("name")]).unwrap();
+        state.begin_resync();
+        state.end_resync().unwrap();
+        assert!(state.properties.is_empty() && state.items.is_empty());
+    }
+
+    #[test]
+    fn a_complete_state_without_properties_is_not_loading_any_more() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
+        assert!(!state.loaded_but_empty);
+        state.on_synced();
+        assert!(state.loaded_but_empty);
+    }
+
+    #[test]
+    fn process_update_assign_updates_name_property() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let update = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Modify,
             obj: vm_moref(),
@@ -868,11 +899,9 @@ mod property_browser_state_unit_tests {
         assert_eq!(state.get_object_name().as_deref(), Some("updated-vm"));
     }
 
-    #[tokio::test]
-    async fn process_update_leave_clears_view() {
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+    #[test]
+    fn process_update_leave_clears_view() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let fill = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Modify,
             obj: vm_moref(),
@@ -895,15 +924,13 @@ mod property_browser_state_unit_tests {
         assert!(state.items.is_empty());
     }
 
-    #[tokio::test]
-    async fn process_update_enter_with_missing_change_set_flags_loaded_but_empty() {
+    #[test]
+    fn process_update_enter_with_missing_change_set_flags_loaded_but_empty() {
         // Reproduces the vcsim behavior on `EnvironmentBrowser`: the server
         // emits `Enter` with no `<changeSet>` element (decoded as
         // `change_set = None`). The browser must flip `loaded_but_empty` so
         // the UI can show an explicit placeholder instead of a black body.
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let empty_enter = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Enter,
             obj: vm_moref(),
@@ -916,14 +943,12 @@ mod property_browser_state_unit_tests {
         assert!(state.loaded_but_empty, "empty-enter must flip the flag");
     }
 
-    #[tokio::test]
-    async fn process_update_enter_with_empty_change_set_vec_flags_loaded_but_empty() {
+    #[test]
+    fn process_update_enter_with_empty_change_set_vec_flags_loaded_but_empty() {
         // Same intent as above but with `change_set = Some(vec![])` — some
         // servers encode the "no property values" case as an empty
         // sequence rather than a missing element.
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let empty_enter = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Enter,
             obj: vm_moref(),
@@ -935,11 +960,9 @@ mod property_browser_state_unit_tests {
         assert!(state.loaded_but_empty, "empty-enter must flip the flag");
     }
 
-    #[tokio::test]
-    async fn successful_update_after_empty_enter_clears_loaded_but_empty() {
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+    #[test]
+    fn successful_update_after_empty_enter_clears_loaded_but_empty() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let empty_enter = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Enter,
             obj: vm_moref(),
@@ -969,11 +992,9 @@ mod property_browser_state_unit_tests {
         assert!(!state.items.is_empty());
     }
 
-    #[tokio::test]
-    async fn process_update_ignores_wrong_object_id() {
-        let mut state = PropertyBrowserState::new(vm_moref(), None)
-            .await
-            .expect("new");
+    #[test]
+    fn process_update_ignores_wrong_object_id() {
+        let mut state = PropertyBrowserState::new(vm_moref(), None);
         let wrong = ObjectUpdate {
             kind: ObjectUpdateKindEnum::Modify,
             obj: ManagedObjectReference {
@@ -993,8 +1014,8 @@ mod property_browser_state_unit_tests {
         assert!(state.properties.is_empty());
     }
 
-    #[tokio::test]
-    async fn static_view_process_update_is_no_op() {
+    #[test]
+    fn static_view_process_update_is_no_op() {
         let root = json_object_str(r#"{"k":1}"#);
         let mut state = PropertyBrowserState::from_static_json(
             BrowserMetadata {
@@ -1126,6 +1147,7 @@ mod unicode_tests {
             items: Vec::new(),
             state: TreeState::default(),
             loaded_but_empty: false,
+            resynced: None,
         }
     }
 

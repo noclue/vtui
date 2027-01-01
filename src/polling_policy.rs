@@ -1,12 +1,4 @@
-//! Pure demand rules for PropertyCollector vs perf polling (unit-tested).
-
-/// Whether PropertyCollector long-polls should run for the current body pane class.
-pub(crate) fn property_collector_wanted(
-    resource_browser: bool,
-    managed_property_browser: bool,
-) -> bool {
-    resource_browser || managed_property_browser
-}
+//! Pure demand rules for perf polling (unit-tested).
 
 /// Which `QueryPerf` request the worker should be running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,14 +33,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn property_collector_resource_or_managed_property_only() {
-        assert!(property_collector_wanted(true, false));
-        assert!(property_collector_wanted(false, true));
-        assert!(!property_collector_wanted(false, false));
-        assert!(property_collector_wanted(true, true));
-    }
-
-    #[test]
     fn perf_only_when_resource_browser_and_summary_modal_closed() {
         assert!(perf_polling_wanted(true, false));
         assert!(!perf_polling_wanted(true, true));
@@ -57,9 +41,8 @@ mod tests {
     }
 
     #[test]
-    fn overview_does_not_request_property_collector_and_table_stays_for_inventory() {
+    fn overview_wins_and_table_stays_for_inventory() {
         assert_eq!(perf_poll_mode(false, false, true), PerfPollMode::Overview);
-        assert!(!property_collector_wanted(false, false));
         assert_eq!(perf_poll_mode(true, false, false), PerfPollMode::Table);
         assert_eq!(perf_poll_mode(true, true, false), PerfPollMode::Off);
         assert_eq!(perf_poll_mode(false, true, true), PerfPollMode::Off);

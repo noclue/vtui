@@ -37,13 +37,13 @@ See the [Chocolatey package page](https://community.chocolatey.org/packages/vtui
 macOS and Linux:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/noclue/vtui/releases/download/v0.2.10/vtui-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/noclue/vtui/releases/download/v0.2.11/vtui-installer.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/noclue/vtui/releases/download/v0.2.10/vtui-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/noclue/vtui/releases/download/v0.2.11/vtui-installer.ps1 | iex"
 ```
 
 ## Supported Platforms
@@ -70,6 +70,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/noclue/vtui/releas
 - Inspect raw vSphere properties for any object
 - Export object properties to a timestamped JSON file with `j`
 - Navigate backward through browsing history with `Backspace`
+- Keeps working through network outages, and logs in again when the session is lost. If something hangs, the caption in the top left corner of the view offers `Ctrl-R` to reconnect
 - Switch resource types with `r`
 - File logging under the platform state directory (see **Logging** below): separate **application** and **wire** logs with rotation and retention
 

@@ -41,6 +41,10 @@ impl HistoryManager {
         self.history.push_back(History::Property(entry));
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
     /// Returns the last entry in the history.
     pub fn pop(&mut self) -> Option<History> {
         if self.history.is_empty() {

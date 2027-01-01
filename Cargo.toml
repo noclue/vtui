@@ -1,13 +1,12 @@
 [package]
 name = "vtui"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 # flexi_logger 0.32 requires Rust 1.91
 rust-version = "1.91"
 description = "Terminal UI for browsing VMware vSphere inventory"
 license = "Apache-2.0"
 repository = "https://github.com/noclue/vtui"
-homepage = "https://github.com/noclue/vtui"
 readme = "README.md"
 keywords = ["tui", "vmware", "vsphere", "esxi", "terminal"]
 categories = ["command-line-utilities"]
@@ -19,12 +18,11 @@ crossterm = {  version = "0.29", features = ["event-stream"]}
 futures = "0.3"
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "sync", "time"] }
 ratatui = {  version = "0.30" , features = ["crossterm"]}
-vim_rs = { version = "0.7.0", default-features = false, features = ["xml", "vcsim_compat", "perf"] }
-reqwest = { version = "0.13" }
+vim_rs = { version = "0.8.0", features = ["xml", "vcsim_compat", "perf"] }
 tui-tree-widget = "0.24"
 miniserde = "0.1"
 log = "0.4"
-flexi_logger = { version = "0.32", features = ["compress"] }
+flexi_logger = { version = "0.32.1", features = ["compress"] }
 jiff = "1"
 indexmap = "2.14"
 thiserror = "2.0.21"
