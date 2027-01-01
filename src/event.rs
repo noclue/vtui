@@ -4,6 +4,7 @@ use crate::prop_browser::PropertyHistoryRecord;
 use crate::resource_browser::EventBrowserPayload;
 use crate::resource_browser::HistoryRecord as ResourceHistoryRecord;
 use crate::resource_type::ResourceType;
+use crate::tags::TagsView;
 use crate::vm_power_actions::VmActionContext;
 use crate::vm_summary::VmSummary;
 use anyhow::{Context, Result};
@@ -130,6 +131,11 @@ pub enum AppEvent {
     HostSummaryFailed {
         request_id: OperationId,
         error: String,
+    },
+    /// The tags for a VM or host summary arrived, or can't be loaded.
+    TagsLoaded {
+        request_id: OperationId,
+        tags: TagsView,
     },
     /// A queued inventory operation completed successfully.
     OperationSucceeded {

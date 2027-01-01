@@ -18,6 +18,7 @@ use crate::resource_browser::event_to_browser_object;
 use crate::resource_browser::{HistoryRecord, ResourceManager};
 use crate::resource_type::{ResourceSelectionState, ResourceType};
 use crate::search::SearchState;
+use crate::tags::{TagLoader, TagsView};
 use crate::vm_action_ui::{self, VmActionKeyOutcome, VmActionUi};
 use crate::vm_power_actions::VmPowerAction;
 use crate::vm_summary_ui::{VmSummaryKeyOutcome, VmSummaryUi};
@@ -99,6 +100,8 @@ pub struct App {
     checking: bool,
     /// For a new session when the old one is lost.
     login: Login,
+    /// `None` for ESXi, which has no tags.
+    tags: Option<TagLoader>,
     /// When the last new login succeeded.
     last_login: Option<Instant>,
     /// The view and the text of the last error from the hub. It can arrive in several ways.
@@ -273,6 +276,7 @@ impl App {
             wake: Arc::new(Notify::new()),
         };
         let resource_mgr = ResourceManager::new(source.clone(), ResourceType::VirtualMachine)?;
+        let is_vcenter = client.service_content().about.api_type == "VirtualCenter";
         let mut app = Self {
             should_quit: false,
             source,
@@ -280,6 +284,7 @@ impl App {
             hub_started: Instant::now(),
             link: Link::Online,
             checking: false,
+            tags: is_vcenter.then(|| TagLoader::new(login.clone())),
             login,
             last_login: None,
             last_live_error: None,
@@ -782,6 +787,10 @@ impl App {
                     "vm summary: open (queue fetch) request_id={request_id} vm={vm_label}"
                 );
                 self.vm_summary_ui.start_loading(request_id);
+                if let Some(tags) = &self.tags {
+                    self.vm_summary_ui.set_tags(request_id, TagsView::Loading);
+                    tags.load(request_id, &vm_ref, self.events.clone_event_sender());
+                }
                 let req = OperationRequest::PrefetchVmSummary {
                     request_id,
                     vm: vm_ref,
@@ -806,6 +815,10 @@ impl App {
                     "host summary: open (queue fetch) request_id={request_id} host={host_label}"
                 );
                 self.host_summary_ui.start_loading(request_id);
+                if let Some(tags) = &self.tags {
+                    self.host_summary_ui.set_tags(request_id, TagsView::Loading);
+                    tags.load(request_id, &host_ref, self.events.clone_event_sender());
+                }
                 let req = OperationRequest::PrefetchHostSummary {
                     request_id,
                     host: host_ref,
@@ -874,6 +887,11 @@ impl App {
                         "host summary: ignoring HostSummaryFailed (stale request_id={request_id}): {error}"
                     );
                 }
+            }
+            // Each ignores what isn't for the summary that it shows.
+            AppEvent::TagsLoaded { request_id, tags } => {
+                self.vm_summary_ui.set_tags(request_id, tags.clone());
+                self.host_summary_ui.set_tags(request_id, tags);
             }
             AppEvent::OperationSucceeded { op_id, message } => {
                 if self.vm_action_pending_execute == Some(op_id) {

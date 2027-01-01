@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.11] - 2026-12-30
+## [0.2.11] - 2027-01-01
+
+### Added
+
+- **Tags** in the VM and host summary (`s`), grouped by category. They load in the background, so the summary opens as fast as before. This needs vCenter 7.0 U2 or newer; ESXi has no tags. With SOAP, and before vCenter 8.0 U3, vTUI opens a second session for them and closes it when you quit.
 
 ### Changed
 

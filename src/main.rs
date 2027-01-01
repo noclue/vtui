@@ -28,6 +28,7 @@ mod prop_browser;
 mod resource_browser;
 mod resource_type;
 mod search;
+mod tags;
 mod vm_action_ui;
 mod vm_power_actions;
 mod vm_summary;
