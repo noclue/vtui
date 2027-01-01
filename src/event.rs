@@ -9,6 +9,7 @@ use crate::vm_summary::VmSummary;
 use anyhow::{Context, Result};
 use futures::{FutureExt, StreamExt};
 use ratatui::crossterm::event::Event as CrosstermEvent;
+use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use vim_rs::core::client::Error as ClientError;
 use vim_rs::core::error::Error;
@@ -149,6 +150,9 @@ pub struct EventHandler {
     sender: mpsc::UnboundedSender<Event>,
     /// Event receiver channel.
     receiver: mpsc::UnboundedReceiver<Event>,
+    /// What the UI has sent to itself while it handled an event. This goes before everything in
+    /// the channel: a key that opens a pop-up must open it before the next key is handled.
+    own: VecDeque<AppEvent>,
 
     event_dispatch: Option<tokio::task::JoinHandle<Result<()>>>,
 }
@@ -162,6 +166,7 @@ impl EventHandler {
         Self {
             sender,
             receiver,
+            own: VecDeque::new(),
             event_dispatch: Some(event_dispatch),
         }
     }
@@ -171,7 +176,8 @@ impl EventHandler {
         self.sender.clone()
     }
 
-    /// Receives an event from the sender.
+    /// Receives the next event: first the app events of [`Self::send`], then the terminal and the
+    /// background tasks.
     ///
     /// This function blocks until an event is received.
     ///
@@ -181,20 +187,20 @@ impl EventHandler {
     /// error occurs in the event thread. In practice, this should not happen unless there is a
     /// problem with the underlying terminal.
     pub async fn next(&mut self) -> Result<Event> {
+        if let Some(event) = self.own.pop_front() {
+            return Ok(Event::App(Box::new(event)));
+        }
         self.receiver
             .recv()
             .await
             .context("Failed to receive event")
     }
 
-    /// Queue an app event to be sent to the event receiver.
+    /// Queue an app event from the UI itself. It is handled before any key that is typed already.
     ///
-    /// This is useful for sending events to the event handler which will be processed by the next
-    /// iteration of the application's event loop.
+    /// Background tasks use [`Self::clone_event_sender`] instead.
     pub fn send(&mut self, app_event: AppEvent) {
-        // Ignore the result as the reciever cannot be dropped while this struct still has a
-        // reference to it
-        let _ = self.sender.send(Event::App(Box::new(app_event)));
+        self.own.push_back(app_event);
     }
 
     /// Closes the receiver and waits for the terminal task to finish.
@@ -221,4 +227,48 @@ async fn run_terminal_loop(sender: mpsc::UnboundedSender<Event>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    fn without_terminal() -> EventHandler {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        EventHandler {
+            sender,
+            receiver,
+            own: VecDeque::new(),
+            event_dispatch: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn own_events_go_before_typed_keys() {
+        let mut events = without_terminal();
+        let terminal = events.clone_event_sender();
+        for c in ['/', 'q'] {
+            let key = KeyEvent::from(KeyCode::Char(c));
+            terminal
+                .send(Event::Crossterm(CrosstermEvent::Key(key)))
+                .unwrap();
+        }
+        let is_key = |event: Event, c| matches!(event, Event::Crossterm(CrosstermEvent::Key(key)) if key.code == KeyCode::Char(c));
+        let is_app = |event: Event| match event {
+            Event::App(event) => *event,
+            Event::Crossterm(event) => panic!("{event:?} came too early"),
+        };
+
+        assert!(is_key(events.next().await.unwrap(), '/'));
+        events.send(AppEvent::OpenSearch);
+        events.send(AppEvent::OpenResourceSelection);
+
+        // In the order they were sent, and only then the next key.
+        let first = is_app(events.next().await.unwrap());
+        assert!(matches!(first, AppEvent::OpenSearch));
+        let second = is_app(events.next().await.unwrap());
+        assert!(matches!(second, AppEvent::OpenResourceSelection));
+        assert!(is_key(events.next().await.unwrap(), 'q'));
+    }
 }

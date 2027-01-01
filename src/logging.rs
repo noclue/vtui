@@ -89,7 +89,8 @@ pub fn cleanup_from_rotating(rot: &RotatingFileConfig) -> Cleanup {
 const UTC_TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 
 fn utc_timestamp(now: &mut DeferredNow) -> String {
-    now.now_utc_owned().strftime(UTC_TS_FORMAT).to_string()
+    let utc = now.now().with_time_zone(jiff::tz::TimeZone::UTC);
+    utc.strftime(UTC_TS_FORMAT).to_string()
 }
 
 fn vtui_utc_format(
@@ -220,7 +221,7 @@ pub fn init(resolved: &ResolvedLogging, rust_log_note: bool) -> Result<flexi_log
         );
     }
 
-    DeferredNow::force_utc();
+    flexi_logger::use_utc();
 
     let Some(logs) = logs_dir() else {
         return init_stderr_only(resolved.app_level);
@@ -417,6 +418,8 @@ mod tests {
 
     #[test]
     fn utc_timestamp_is_rfc3339_millis_z() {
+        // Panics if another test has asked for the time before without it.
+        flexi_logger::use_utc();
         let mut now = DeferredNow::new();
         let ts = utc_timestamp(&mut now);
         let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$").unwrap();
@@ -433,7 +436,7 @@ mod tests {
 
     #[test]
     fn routing_wire_vs_app() {
-        DeferredNow::force_utc();
+        flexi_logger::use_utc();
         let mut now = DeferredNow::new();
         let app = Arc::new(TestVecWriter {
             lines: Arc::new(Mutex::new(Vec::new())),
@@ -555,7 +558,7 @@ mod tests {
             filters: base.filters,
         };
 
-        DeferredNow::force_utc();
+        flexi_logger::use_utc();
         let h = init(&detailed, false).expect("init");
         log::info!(target: "vtui", "hello_app");
         log::log!(

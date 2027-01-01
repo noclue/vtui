@@ -847,7 +847,7 @@ level = "debug"
 
     #[test]
     fn default_app_policy_matches_spec() {
-        let r = resolve_logging(None, None).unwrap();
+        let r = with_log_level(None, || resolve_logging(None, None)).unwrap();
         assert_eq!(r.app_level, LevelFilter::Info);
         assert!(r.app_rotation.rotate_daily);
         assert_eq!(r.app_rotation.max_size_mib, 10);
@@ -871,7 +871,7 @@ level = "debug"
             toml::from_str("default_env=\"a\"\n[environments.a]\nserver=\"s\"\nusername=\"u\"\n")
                 .unwrap();
         assert!(c.logging.is_none());
-        let r = resolve_logging(c.logging.as_ref(), None).unwrap();
+        let r = with_log_level(None, || resolve_logging(c.logging.as_ref(), None)).unwrap();
         assert_eq!(r.app_level, LevelFilter::Info);
     }
 
