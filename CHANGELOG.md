@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.11] - 2026-12-30
 
+### Added
+
+- **Tags** in the VM and host summary (`s`), grouped by category. They load in the background, so the summary opens as fast as before. This needs vCenter 7.0 U2 or newer; ESXi has no tags. With SOAP, and before vCenter 8.0 U3, vTUI opens a second session for them and closes it when you quit.
+
 ### Changed
 
 - **`vim_rs` 0.8:** inventory, events, tasks, and properties now come from its update hub. Views open at once and fill in the background (`opening…`, `loading…` in the top left corner), so a slow or silent server no longer blocks keys or drawing.

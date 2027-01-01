@@ -2,6 +2,7 @@
 
 use crate::operation_types::OperationId;
 use crate::resource_browser::formatting::{STATUS, format_compact_mem_bytes, status_color};
+use crate::tags::{self, TagsView};
 use crate::vm_summary::format::format_popup_cpu_mhz;
 use crate::vm_summary::{VmDiskRow, VmNetworkRow, VmSummary};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -31,6 +32,9 @@ const BACKGROUND_COLOR: Color = Color::Rgb(32, 32, 32);
 pub struct VmSummaryUi {
     layer: VmSummaryLayer,
     pending_request: Option<OperationId>,
+    /// For the summary of this request. They can arrive before or after the rest. `None`: the server
+    /// has no tags.
+    tags: Option<(OperationId, TagsView)>,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +74,7 @@ impl VmSummaryUi {
             "vm summary ui: loading state request_id={request_id}"
         );
         self.pending_request = Some(request_id);
+        self.tags = None;
         self.layer = VmSummaryLayer::Loading {
             _request_id: request_id,
         };
@@ -81,6 +86,21 @@ impl VmSummaryUi {
         }
         self.layer = VmSummaryLayer::Closed;
         self.pending_request = None;
+        self.tags = None;
+    }
+
+    /// The first call for a request must come before its summary. Later ones for another request are
+    /// ignored.
+    pub fn set_tags(&mut self, request_id: OperationId, tags: TagsView) {
+        let is_shown = matches!(&self.tags, Some((shown, _)) if *shown == request_id);
+        if !is_shown && !self.pending_matches(request_id) {
+            return;
+        }
+        self.tags = Some((request_id, tags));
+        if let VmSummaryLayer::Ready { content_width, .. } = &mut self.layer {
+            // Builds the text again.
+            *content_width = 0;
+        }
     }
 
     pub fn pending_matches(&self, request_id: OperationId) -> bool {
@@ -225,7 +245,11 @@ impl VmSummaryUi {
                 *viewport_height = inner.height;
                 let inner_w = inner.width;
                 if *content_width != inner_w {
-                    let lines = build_summary_lines(summary, inner_w as usize);
+                    let lines = build_summary_lines(
+                        summary,
+                        self.tags.as_ref().map(|(_, tags)| tags),
+                        inner_w as usize,
+                    );
                     let line_count = lines.len();
                     debug!(
                         target: "vm_summary",
@@ -409,7 +433,11 @@ fn split_comma_phrases(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn build_summary_lines(s: &VmSummary, total_width: usize) -> Vec<Line<'static>> {
+fn build_summary_lines(
+    s: &VmSummary,
+    tags: Option<&TagsView>,
+    total_width: usize,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     let (left_w, right_w) = header_column_widths(total_width);
@@ -515,6 +543,10 @@ fn build_summary_lines(s: &VmSummary, total_width: usize) -> Vec<Line<'static>> 
         left_w,
         right_w,
     ));
+
+    if let Some(tags) = tags {
+        lines.extend(tags::section(tags, total_width));
+    }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(

@@ -9,6 +9,7 @@ use crate::resource_browser::formatting::{
     ID_COLUMN_WIDTH, STATUS, STATUS_COLUMN_WIDTH, format_compact_bitrate_bps,
     format_compact_mem_bytes, format_compact_mhz, status_color,
 };
+use crate::tags::{self, TagsView};
 use crate::vm_summary::format::format_popup_cpu_mhz;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use log::debug;
@@ -45,6 +46,9 @@ const SUSPENDED: &str = "◐ ";
 pub struct HostSummaryUi {
     layer: HostSummaryLayer,
     pending_request: Option<OperationId>,
+    /// For the summary of this request. They can arrive before or after the rest. `None`: the server
+    /// has no tags.
+    tags: Option<(OperationId, TagsView)>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +86,7 @@ impl HostSummaryUi {
             "host summary ui: loading state request_id={request_id}"
         );
         self.pending_request = Some(request_id);
+        self.tags = None;
         self.layer = HostSummaryLayer::Loading {
             _request_id: request_id,
         };
@@ -93,6 +98,21 @@ impl HostSummaryUi {
         }
         self.layer = HostSummaryLayer::Closed;
         self.pending_request = None;
+        self.tags = None;
+    }
+
+    /// The first call for a request must come before its summary. Later ones for another request are
+    /// ignored.
+    pub fn set_tags(&mut self, request_id: OperationId, tags: TagsView) {
+        let is_shown = matches!(&self.tags, Some((shown, _)) if *shown == request_id);
+        if !is_shown && !self.pending_matches(request_id) {
+            return;
+        }
+        self.tags = Some((request_id, tags));
+        if let HostSummaryLayer::Ready { content_width, .. } = &mut self.layer {
+            // Builds the text again.
+            *content_width = 0;
+        }
     }
 
     pub fn pending_matches(&self, request_id: OperationId) -> bool {
@@ -237,7 +257,11 @@ impl HostSummaryUi {
                 *viewport_height = inner.height;
                 let inner_w = inner.width;
                 if *content_width != inner_w {
-                    let lines = build_summary_lines(summary, inner_w as usize);
+                    let lines = build_summary_lines(
+                        summary,
+                        self.tags.as_ref().map(|(_, tags)| tags),
+                        inner_w as usize,
+                    );
                     let line_count = lines.len();
                     debug!(
                         target: LOG_TARGET,
@@ -522,7 +546,11 @@ fn format_vm_power(ps: &VirtualMachinePowerStateEnum) -> &'static str {
     }
 }
 
-fn build_summary_lines(s: &HostSummary, total_width: usize) -> Vec<Line<'static>> {
+fn build_summary_lines(
+    s: &HostSummary,
+    tags: Option<&TagsView>,
+    total_width: usize,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let (left_w, right_w) = header_column_widths(total_width);
 
@@ -620,6 +648,10 @@ fn build_summary_lines(s: &HostSummary, total_width: usize) -> Vec<Line<'static>
         left_w,
         right_w,
     ));
+
+    if let Some(tags) = tags {
+        lines.extend(tags::section(tags, total_width));
+    }
 
     if !s.memory_tiers.is_empty() {
         lines.push(Line::from(""));
@@ -1060,6 +1092,50 @@ mod tests {
         ui.apply_success(2, minimal_summary());
         assert!(ui.pending_matches(1));
         assert!(ui.is_active());
+    }
+
+    fn some_tags() -> TagsView {
+        let group = |category: &str, tags: &[&str]| tags::TagGroup {
+            category: category.into(),
+            tags: tags.iter().map(ToString::to_string).collect(),
+        };
+        TagsView::Ready(vec![
+            group("Backup", &["Daily", "Offsite"]),
+            group("Service Tier", &["Platinum"]),
+            group("VM Classes", &["Production"]),
+        ])
+    }
+
+    #[test]
+    fn snapshot_tags() {
+        let mut ui = HostSummaryUi::default();
+        ui.start_loading(1);
+        ui.set_tags(1, TagsView::Loading);
+        ui.apply_success(1, minimal_summary());
+        assert!(render_snapshot(&mut ui, 80, 22).contains("loading…"));
+        ui.set_tags(1, some_tags());
+        assert_snapshot!(render_snapshot(&mut ui, 80, 22));
+    }
+
+    #[test]
+    fn tags_before_the_summary_and_for_another_one() {
+        let mut ui = HostSummaryUi::default();
+        ui.start_loading(1);
+        ui.set_tags(1, TagsView::Loading);
+        ui.set_tags(1, some_tags());
+        ui.apply_success(1, minimal_summary());
+        assert!(render_snapshot(&mut ui, 80, 22).contains("Platinum"));
+
+        ui.start_loading(2);
+        ui.set_tags(2, TagsView::Loading);
+        ui.apply_success(2, minimal_summary());
+        ui.set_tags(1, some_tags());
+        let shown = render_snapshot(&mut ui, 80, 22);
+        assert!(shown.contains("loading…") && !shown.contains("Platinum"));
+
+        ui.close();
+        ui.set_tags(2, some_tags());
+        assert!(ui.tags.is_none() && !ui.is_active());
     }
 
     #[test]

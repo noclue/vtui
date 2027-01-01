@@ -1392,6 +1392,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "midiserde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bc714f0596e4cd6b39d1e7bf290ec496828e3c5fe0346a500268d613e0e0ed4"
+dependencies = [
+ "base64 0.23.1",
+ "miniserde",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3022,6 +3032,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vc_auto"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8c5460eca2318be09953d763a2ee6f7c9c63bcf4c180358b484c3679faa8615"
+dependencies = [
+ "midiserde",
+ "vc_core",
+]
+
+[[package]]
 name = "vc_core"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3107,6 +3127,7 @@ dependencies = [
  "tokio",
  "toml",
  "tui-tree-widget",
+ "vc_auto",
  "vim_rs",
 ]
 
